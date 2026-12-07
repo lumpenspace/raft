@@ -53,6 +53,8 @@ raft = "raft.cli:main"
 [project.optional-dependencies]
 # Huggingface finetuning on a GPU pod (`raft ft:run` with a non-OpenAI model).
 hf = ["opbdh[ft]>=1.10.1,<2"]
+# Apple Silicon native LoRA/QLoRA training & serving (`raft ft:run --target mlx`).
+mlx = ["mlx-lm>=0.22"]
 # PDF sources in the gather phase of `raft interactive`.
 pdf = ["pypdf>=4.0"]
 # `raft ft:run --target mps|cuda`: the native opbdh runner trains in this
@@ -81,7 +83,7 @@ packages = ["src/raft"]
 # Without this, hatchling's sdist default packs the repo root — including the
 # 1.9 MB of sample corpora and chroma databases under data/.
 [tool.hatch.build.targets.sdist]
-include = ["src/raft", "tests", "examples", "README.md", "LICENSE"]
+include = ["src/raft", "tests", "examples", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

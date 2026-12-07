@@ -44,15 +44,14 @@ from .hf_finetune import (
     run_hf_finetune,
 )
 from .interactive import ask, choose, confirm
-from .memories import MemoryManager
 from .project import DatasetLike, DatasetPaths, dataset_paths
 
 PHASES = [
-    ("gather", "collect documents and conversations"),
-    ("prep", "chunk, embed, generate the finetune examples"),
-    ("train", "pick a model and a venue, run the finetune"),
-    ("eval", "try the benchmark and test questions on the result"),
-    ("serve", "talk to the persona"),
+    ("gather", "add their writing, tweets, and interviews"),
+    ("prep", "turn writings into memories & build training examples"),
+    ("train", "fine-tune a model on how they think and reply"),
+    ("eval", "test the persona on sample questions"),
+    ("serve", "interview the persona in terminal or browser"),
 ]
 
 
@@ -108,21 +107,24 @@ def render_phases(status: dict, suggested: int) -> None:
 
 
 def pick_dataset() -> tuple:
-    """Choose an existing dataset to resume, or start a new one."""
+    """Choose an existing persona project to resume, or start a new one."""
     existing = state.list_datasets()
     if existing:
         default = 0 if len(existing) == 1 else len(existing)
-        pick = choose("Dataset", existing + ["new dataset"], default=default)
+        pick = choose("Which persona project?", existing + ["create a new persona"], default=default)
         if pick < len(existing):
             name = existing[pick]
             target = state.load_meta(name).get("target", "")
             if not target:
-                target = ask("Who is the target (the person to emulate)?", name)
+                target = ask("Who is the person you'd like to simulate?", name)
                 state.update_meta(name, target=target)
             return name, target
-    target = ask("Who is the target (the person to emulate)?")
+    target = ask("Who is the person you'd like to simulate?")
+    suggested = re.sub(r"[^a-zA-Z0-9._-]+", "-", target.strip().lower()).strip("._-") or "persona"
+    if len(suggested) < 3:
+        suggested = f"persona-{suggested}"
     while True:
-        name = ask("Dataset name", target.replace(" ", "_").lower())
+        name = ask("Short folder/project name (e.g. nick-land)", suggested)
         # chroma collection names: 3+ chars of [a-zA-Z0-9._-], starting
         # and ending alphanumeric -- reject now, not at embed time.
         if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]+[a-zA-Z0-9]", name):
@@ -146,18 +148,28 @@ def collect_paths(prompt: str) -> List[str]:
         paths.extend(expanded)
 
 
-def gather_conversations(name: str, target: str) -> bool:
+def gather_conversations(name: DatasetLike, target: str) -> bool:
     """Collect conversation examples. Returns True if any were added."""
     added = False
     paths = collect_paths(
-        "Conversation example files (transcripts, chat logs, raw text --\n"
-        "unstructured files are converted with an LLM)"
+        "Interview transcripts, chat logs, or raw Q&A files\n"
+        "(plain text is structured automatically with an LLM)"
     )
+    if not paths:
+        return False
+    date = ask(
+        "Approximate date for these interviews? [YYYY-MM-DD] (optional -- stops them recalling future writing)",
+        "",
+    )
+    context = ask("Setting description", "an interview")
     for path in paths:
         try:
-            written = import_conversation_file(name, path, target)
-            hx.ok(f"{path} -> {written}")
-            added = True
+            written = import_conversation_file(
+                name, path, target, date=date, context=context, dedupe=True
+            )
+            if written:
+                hx.ok(f"{path} -> {written}")
+                added = True
         except ValueError as e:
             hx.warn(f"skipped: {e}")
     return added
@@ -182,39 +194,66 @@ def add_substack(
 
 
 SOURCE_KINDS = [
-    "tweets (X / Bluesky)", "Substack", "blog / RSS / Atom feed",
-    "web page / interview URL", "PDF files", "local text / JSONL files",
-    "conversation files / chat logs", "LessWrong / EA Forum (posts + comments)",
+    "X / Twitter or Bluesky (live handle or official X archive)",
+    "Substack newsletter (full archive by subdomain)",
+    "Blog or RSS / Atom feed (website URL)",
+    "Web page or online interview (single URL)",
+    "PDF files (books, essays, or interview PDFs)",
+    "Local text / Markdown / JSONL files (essays or notes)",
+    "Interview transcripts or chat logs (raw text, JSON, or JSONL)",
+    "LessWrong / EA Forum user (posts and comment threads)",
+    "Scraped tweets list (CSV, JSON, JSONL, or plain text file)",
 ]
-TWEETS, LESSWRONG = 0, 7
+TWEETS, LESSWRONG, SCRAPED_TWEETS = 0, 7, 8
 
-# The `raft fetch <source>` behind each fetched kind (local files and chat
-# logs have no fetcher: they are imported from paths).
-FETCH_SOURCES = {TWEETS: "tweets", 1: "substack", 2: "rss", 3: "url", 4: "pdf", LESSWRONG: "lesswrong"}
+# The `raft fetch <source>` behind each fetched kind.
+FETCH_SOURCES = {
+    TWEETS: "tweets",
+    1: "substack",
+    2: "rss",
+    3: "url",
+    4: "pdf",
+    5: "file",
+    6: "file",
+    LESSWRONG: "lesswrong",
+    SCRAPED_TWEETS: "tweets --file <path>",
+}
 
 # Sources that can feed both destinations at once, and how.
 SPLIT_ROLES = {
-    TWEETS: "both, split replies into conversations and other posts into grounding",
-    LESSWRONG: "both: posts and quick takes as grounding, comment threads as conversations",
+    TWEETS: "Both (split replies into how they talk & standalone posts into memory)",
+    LESSWRONG: "Both (posts as memory, comment threads as conversations)",
+    SCRAPED_TWEETS: "Both (replies teach how they talk, standalone tweets become memory)",
 }
 
 
-def plan_sources() -> list[dict]:
+def plan_sources(target: str = "") -> list[dict]:
     """Collect all source choices and their roles before fetching anything."""
     plan = []
-    hx.say("What sources do you have? Add as many as you like, then start importing.")
-    hx.say("Conversations teach replies; grounding documents supply retrieval context. Grounding is optional.")
+    who = target or "this person"
+    hx.say(f"Which sources do you have for {who}? Add as many as you like, then choose 'Start importing'.")
+    hx.say("  - 'How they talk' (interviews, Q&As, replies) teaches voice and reasoning.")
+    hx.say("  - 'Background memory' (essays, books, standalone tweets) supplies searchable recall.")
     while True:
-        kind = choose("Available sources", SOURCE_KINDS + ["start importing"], default=len(SOURCE_KINDS) if plan else 0)
+        if plan:
+            hx.say(f"Queued so far: {', '.join(SOURCE_KINDS[p['kind']].split(' (')[0] for p in plan)}")
+        kind = choose(
+            "Which source would you like to add?",
+            SOURCE_KINDS + ["Start importing"],
+            default=len(SOURCE_KINDS) if plan else 0,
+        )
         if kind == len(SOURCE_KINDS):
             return plan
-        roles = ["conversations", "grounding documents"]
+        roles = [
+            "How they talk (interviews, Q&As, or replies)",
+            "Background memory (essays, books, or posts they can recall)",
+        ]
         if kind in SPLIT_ROLES:
             roles.append(SPLIT_ROLES[kind])
-        default = 2 if kind == LESSWRONG else 0 if kind in (TWEETS, 6) else 1
-        role = choose(f"Use {SOURCE_KINDS[kind]} for", roles, default=default)
+        default = 2 if kind in (TWEETS, LESSWRONG, SCRAPED_TWEETS) else 0 if kind == 6 else 1
+        role = choose(f"How should {SOURCE_KINDS[kind].split(' (')[0]} be used?", roles, default=default)
         plan.append({"kind": kind, "role": ["conversation", "corpus", "auto"][role]})
-        hx.say(f"Added {SOURCE_KINDS[kind]}: {roles[role]}")
+        hx.say(f"Added: {SOURCE_KINDS[kind].split(' (')[0]} -> {['conversations', 'memory', 'both'][role]}")
 
 
 def import_planned_source(name: DatasetLike, target: str, item: dict) -> None:
@@ -223,6 +262,13 @@ def import_planned_source(name: DatasetLike, target: str, item: dict) -> None:
     if kind == TWEETS:
         from .tweet_mode import run_tweet_mode
         run_tweet_mode(name, target, standalone=False, role=role)
+        return
+    if kind == SCRAPED_TWEETS:
+        from .tweet_mode import import_scraped_tweets_file
+
+        paths = collect_paths("Scraped tweets file(s) (CSV, JSON, JSONL, or TXT)")
+        for path in paths:
+            import_scraped_tweets_file(name, path, target, role=role)
         return
     if kind == LESSWRONG:
         from .lesswrong import run_lesswrong_source
@@ -256,28 +302,33 @@ def import_planned_source(name: DatasetLike, target: str, item: dict) -> None:
                 try:
                     transcript = structure_raw_conversation(record["content"], target)
                     write_transcript(name, transcript["participants"], record.get("date") or "unknown",
-                                     record.get("link") or "", transcript["exchanges"])
+                                     record.get("link") or "", transcript["exchanges"], context="an interview")
                 except ValueError as exc:
                     hx.warn(f"{record.get('title', 'document')}: {exc}")
 
 
 def phase_gather(name: DatasetLike, target: str) -> None:
     """Plan multiple sources and their destinations, then import them."""
-    plan = plan_sources()
+    plan = plan_sources(target)
     state.update_meta(name, source_plan=plan)
     for item in plan:
-        hx.step(f"{SOURCE_KINDS[item['kind']]} -> {item['role']}")
+        hx.step(f"{SOURCE_KINDS[item['kind']].split(' (')[0]} -> {item['role']}")
         if item["kind"] in FETCH_SOURCES:
-            hx.say(f"  without the wizard: {dataset_paths(name).command('fetch ' + FETCH_SOURCES[item['kind']])}")
+            hx.say(f"  CLI equivalent: {dataset_paths(name).command('fetch ' + FETCH_SOURCES[item['kind']])}")
         try:
             import_planned_source(name, target, item)
         except (requests.RequestException, ET.ParseError, ValueError, RuntimeError, OSError) as exc:
             hx.warn(f"source skipped: {exc}")
     status = state.dataset_status(name)
-    hx.say(f"{status['corpus_docs']} grounding document(s), {status['transcripts']} conversation(s)")
+    hx.say(f"{status['corpus_docs']} memory document(s), {status['transcripts']} conversation(s)")
+    if status["corpus_docs"] and not status["transcripts"]:
+        hx.warn(
+            "you have memory documents but 0 conversations -- add at least a few interviews or "
+            "replies in 'gather' before training so the model learns how they talk"
+        )
 
 
-def phase_prep(name: str) -> None:
+def phase_prep(name: DatasetLike) -> None:
     """Phase 2: chunk + embed the corpus, generate the finetune examples."""
     status = state.dataset_status(name)
     if not status["corpus_docs"] and not status["transcripts"]:
@@ -285,25 +336,30 @@ def phase_prep(name: str) -> None:
         return
 
     if status["corpus_docs"]:
-        if confirm("Chunk + embed the grounding corpus?"):
+        hx.say("Step 2a: split writings into chunks and index them so the persona can recall them.")
+        if confirm("Chunk + embed the background memory corpus?"):
             files_helper.chunker(name)
             embeddings_helpers.store_grounding_embeddings(name)
     else:
         hx.say("Conversations only: skipping chunking and embedding; training examples will have no retrieved memories.")
 
     if not status["transcripts"]:
-        hx.warn("no conversation examples yet -- add some in the gather phase")
+        hx.warn("no conversation examples yet -- add interviews or replies in the gather phase first")
         return
+    hx.say("Step 2b: pair every interview/reply exchange with relevant earlier memories.")
     if confirm(
         "Generate the finetune examples now?"
     ):
         thinking = confirm(
-            "Format for a thinking model? (recall and a reasoning trace go in <think> blocks; "
-            "Qwen3 and friends)",
+            "Format for a thinking model? (recommended for Qwen3 / open reasoning models; "
+            "say No for OpenAI API)",
             default=bool(state.load_meta(name).get("thinking")),
         )
         state.update_meta(name, thinking=thinking)
-        generate_finetune.generate_finetune(name, thinking=thinking)
+        resume = False
+        if dataset_paths(name).finetune_path.exists():
+            resume = confirm("Previous ft:gen file found -- resume from it instead of starting over?", default=True)
+        generate_finetune.generate_finetune(name, thinking=thinking, resume=resume)
         oai_finetune.create_openai_finetune_file(name, thinking=thinking)
 
 
@@ -373,6 +429,7 @@ def phase_train(name: str) -> None:
             "OpenAI finetuning API (hosted; gpt-4o-mini and friends)",
             "a GPU via opbdh (RunPod / Prime Intellect multi-cloud)",
             "this machine's accelerator via opbdh (Apple Silicon / CUDA)",
+            "Apple Silicon via MLX (mlx-lm LoRA/QLoRA — fast for big models)",
         ],
         default=0,
     )
@@ -412,7 +469,7 @@ def phase_train(name: str) -> None:
         adapter = run_hf_finetune(name, model, interactive=True)
         if adapter:
             state.record_finetuned_model(name, adapter, "hf")
-    else:
+    elif venue == 2:
         opbdh = load_opbdh()
         target = default_local_target(opbdh)
         model = pick_model_interactively(opbdh)
@@ -422,6 +479,17 @@ def phase_train(name: str) -> None:
         adapter = run_hf_finetune(name, model, opbdh_args=["--target", target], interactive=True)
         if adapter:
             state.record_finetuned_model(name, adapter, "hf")
+    else:
+        model = ask("MLX or Huggingface model id", "mlx-community/Qwen3.5-27B-4bit")
+        epochs = ask("Epochs", "2")
+        fuse = confirm("Fuse the LoRA adapter into a standalone MLX model after training?", default=True)
+        collect_test_questions(name, "before training starts")
+        if not confirm(f"Start the {model} MLX finetune on this machine now?", default=True):
+            return
+        flags = ["--target", "mlx", "--epochs", epochs]
+        if fuse:
+            flags.append("--fuse")
+        run_hf_finetune(name, model, opbdh_args=flags, interactive=True)
 
 
 def phase_eval(name: str) -> None:
@@ -449,19 +517,23 @@ def phase_eval(name: str) -> None:
 
     if not questions:
         hx.warn("no test questions to run")
-    elif serve.is_local_adapter(name, model):
+    elif not serve.is_servable_model(name, model):
         hx.warn(
             "the finetuned model is a local adapter; raft cannot run it "
             "from here -- see the serving recipe in phase 5"
         )
     elif confirm(f"Run {len(questions)} test question(s) against {model}?"):
-        manager = MemoryManager(name, {})
-        thinking = bool(state.load_meta(name).get("thinking"))
+        session = serve.InterviewSession(name, model=model)
         for question in questions:
             hx.step(question)
             serve.show_context(name, question)
-            answer = manager.ask_question(question, model=model, thinking=thinking)
-            print(f"\nQ: {question}\nA: {answer}\n")
+            session.reset()
+            turn = session.ask(question)
+            if turn["thinking"]:
+                hx.say(f"thinking: {' '.join(turn['thinking'].split())[:1500]}")
+            for line in turn["invented"]:
+                hx.warn(f"invented while thinking: {line}")
+            print(f"\nQ: {question}\nA: {turn['reply']}\n")
         ran_something = True
 
     if ran_something:
@@ -470,14 +542,39 @@ def phase_eval(name: str) -> None:
         )
 
 
+def phase_serve(name: DatasetLike, target: str) -> None:
+    """Phase 5: interview the persona in the terminal or a web browser."""
+    how = choose(
+        f"How would you like to interview {target}?",
+        [
+            "In this terminal (interactive Q&A)",
+            "In your web browser (chat UI with recall & transcript export)",
+        ],
+        default=0,
+    )
+    interviewer = ask("Your name (interviewer)", "Interviewer")
+    save = ask("Save interview transcript to file (optional, e.g. interview.md)", "")
+    serve.run_serve(
+        name,
+        standalone=False,
+        interviewer=interviewer,
+        save=save,
+        web=8090 if how == 1 else 0,
+    )
+
+
 def run_interactive(dataset: DatasetLike | None = None) -> None:
     """Run the guided five-phase raft session."""
-    hx.banner("build a persona dataset and finetune it")
+    hx.banner("build a persona simulator step by step")
+    hx.say("  1. Gather   — add their writing (memory) and interviews/replies (how they talk)")
+    hx.say("  2. Prep     — index their memories and build training examples")
+    hx.say("  3. Train    — fine-tune OpenAI, a cloud GPU, or Apple Silicon MLX")
+    hx.say("  4. Eval/Ask — test sample questions and interview them live")
     if dataset is None:
         name, target = pick_dataset()
     else:
         name = dataset
-        target = state.load_meta(name).get("target") or ask("Who is the target (the person to emulate)?")
+        target = state.load_meta(name).get("target") or ask("Who is the person you'd like to simulate?")
         state.update_meta(name, target=target)
     initial = state.dataset_status(name)
     if not initial["corpus_docs"] and not initial["transcripts"]:
@@ -488,7 +585,7 @@ def run_interactive(dataset: DatasetLike | None = None) -> None:
         suggested = suggest_phase(status)
         render_phases(status, suggested)
         pick = choose(
-            "Phase",
+            "What would you like to do next?",
             [f"{title} -- {desc}" for title, desc in PHASES] + ["quit"],
             default=suggested,
         )
@@ -501,7 +598,7 @@ def run_interactive(dataset: DatasetLike | None = None) -> None:
         elif pick == 3:
             phase_eval(name)
         elif pick == 4:
-            serve.run_serve(name, standalone=False)
+            phase_serve(name, target)
         else:
             break
 

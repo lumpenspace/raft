@@ -17,6 +17,14 @@ SUMMARY_MODEL = os.environ.get("RAFT_LLM_MODEL", "gpt-4o")
 # carry the persona's voice, so they may use a stronger model.
 REASONING_MODEL = os.environ.get("RAFT_REASONING_MODEL", SUMMARY_MODEL)
 
+
+def _summary_model() -> str:
+    return os.environ.get("RAFT_LLM_MODEL", SUMMARY_MODEL)
+
+
+def _reasoning_model() -> str:
+    return os.environ.get("RAFT_REASONING_MODEL") or _summary_model()
+
 # The previous reply is context, not material: a few hundred characters
 # orient the summariser; the full reply would dominate every prompt.
 CONTEXT_CHARS = 800
@@ -164,7 +172,7 @@ class PromptManager:
                 ),
             ),
         ]
-        response = self.client.chat.completions.create(model=SUMMARY_MODEL, messages=messages, max_tokens=400)
+        response = self.client.chat.completions.create(model=_summary_model(), messages=messages, max_tokens=400)
         return str(response.choices[0].message.content).strip()
 
     def reasoning_trace(
@@ -215,7 +223,7 @@ class PromptManager:
                 ),
             ),
         ]
-        response = self.client.chat.completions.create(model=REASONING_MODEL, messages=messages, max_tokens=700)
+        response = self.client.chat.completions.create(model=_reasoning_model(), messages=messages, max_tokens=700)
         return str(response.choices[0].message.content).strip()
 
     def check_trace(
@@ -256,7 +264,7 @@ class PromptManager:
             ),
         ]
         response = self.client.chat.completions.create(
-            model=REASONING_MODEL, messages=messages, temperature=0, max_tokens=300
+            model=_reasoning_model(), messages=messages, temperature=0, max_tokens=300
         )
         return parse_verdict(str(response.choices[0].message.content or ""))
 

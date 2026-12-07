@@ -14,6 +14,7 @@ transcripts, chat-message arrays, grounding jsonl) are recognised and
 passed through.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -55,12 +56,44 @@ def transcript_path(dataset: DatasetLike, index: int | str) -> str:
     return str(dataset_paths(dataset).transcript_path(index))
 
 
-def next_transcript_index(dataset: DatasetLike) -> int:
-    """Return the first unused transcript index for a dataset name."""
+def list_transcript_indices(dataset: DatasetLike) -> List[int]:
+    """Return sorted existing 1-based numbered transcript indices."""
+    indices: List[int] = []
     i = 1
     while os.path.exists(transcript_path(dataset, i)):
+        indices.append(i)
         i += 1
-    return i
+    return indices
+
+
+def next_transcript_index(dataset: DatasetLike) -> int:
+    """Return the first unused transcript index for a dataset name."""
+    indices = list_transcript_indices(dataset)
+    return (indices[-1] + 1) if indices else 1
+
+
+def transcript_fingerprint(url: str, exchanges: List[List[str]]) -> str:
+    """Stable SHA-256 fingerprint of a transcript's source URL and exchanges."""
+    payload = json.dumps(
+        {"url": url or "", "exchanges": exchanges},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def existing_transcript_fingerprints(dataset: DatasetLike) -> set[str]:
+    """Fingerprints of all numbered transcripts currently stored in the dataset."""
+    seen: set[str] = set()
+    for idx in list_transcript_indices(dataset):
+        path = Path(transcript_path(dataset, idx))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("exchanges"), list):
+            seen.add(transcript_fingerprint(str(data.get("url") or ""), data["exchanges"]))
+    return seen
 
 
 def write_transcript(
@@ -205,9 +238,48 @@ def messages_to_exchanges(
     return exchanges, questioner
 
 
+def _split_for_structuring(
+    raw_text: str, max_chars: int = MAX_STRUCTURE_CHARS, overlap: int = 1500
+) -> List[str]:
+    """Split long raw transcripts on paragraph, line, or whitespace boundaries with overlap."""
+    if len(raw_text) <= max_chars:
+        return [raw_text]
+    overlap = max(0, min(overlap, max_chars // 4))
+    parts: List[str] = []
+    start = 0
+    total = len(raw_text)
+    while start < total:
+        end = min(total, start + max_chars)
+        if end < total:
+            # Prefer a clean break in the second half of the window.
+            floor = start + max_chars // 2
+            split_at = -1
+            for sep in ("\n\n", "\n", " "):
+                pos = raw_text.rfind(sep, floor, end)
+                if pos > floor:
+                    split_at = pos + len(sep)
+                    break
+            if split_at != -1:
+                end = split_at
+        parts.append(raw_text[start:end])
+        if end >= total:
+            break
+        next_start = max(start + 1, end - overlap)
+        # Advance to the start of the next line/word if we landed mid-token when overlapping.
+        if next_start > start:
+            nl = raw_text.find("\n", next_start, end)
+            if nl != -1 and nl + 1 < end:
+                next_start = nl + 1
+        start = next_start
+    return parts
+
+
 def structure_raw_conversation(raw_text: str, target: str) -> Dict[str, Any]:
     """
     Use an LLM to turn an unstructured conversation into transcript JSON.
+
+    Long transcripts are split on clean boundaries with overlap and merged
+    with boundary deduplication.
 
     Args:
         raw_text (str): The raw conversation text.
@@ -217,33 +289,71 @@ def structure_raw_conversation(raw_text: str, target: str) -> Dict[str, Any]:
         Dict[str, Any]: participants/date/url/exchanges dict.
     """
     client = helper_client()
-    if len(raw_text) > MAX_STRUCTURE_CHARS:
-        hx.warn(
-            f"source is {len(raw_text)} chars; structuring the first "
-            f"{MAX_STRUCTURE_CHARS} -- split long files for full coverage"
+    model = os.environ.get("RAFT_LLM_MODEL", STRUCTURER_MODEL)
+    parts = _split_for_structuring(raw_text)
+    merged_exchanges: List[List[str]] = []
+    questioner = ""
+    found_date = ""
+    found_url = ""
+
+    for i, part in enumerate(parts, start=1):
+        if len(parts) > 1:
+            hx.say(f"  structuring part {i}/{len(parts)} ({len(part)} chars)")
+        response = client.chat.completions.create(
+            model=model,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": STRUCTURER_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"The target is: {target}\n\n---\n\n{part}",
+                },
+            ],
         )
-        raw_text = raw_text[:MAX_STRUCTURE_CHARS]
-    response = client.chat.completions.create(
-        model=STRUCTURER_MODEL,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": STRUCTURER_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"The target is: {target}\n\n---\n\n{raw_text}",
-            },
-        ],
-    )
-    data = json.loads(response.choices[0].message.content or "{}")
-    if not isinstance(data.get("exchanges"), list) or not data["exchanges"]:
+        data = json.loads(response.choices[0].message.content or "{}")
+        if not found_date and data.get("date"):
+            found_date = str(data["date"])
+        if not found_url and data.get("url"):
+            found_url = str(data["url"])
+        part_q = ((data.get("participants") or {}).get("q") or "").strip()
+        if part_q and (not questioner or (questioner == "Interviewer" and part_q != "Interviewer")):
+            questioner = part_q
+        exchanges = data.get("exchanges")
+        if not isinstance(exchanges, list):
+            continue
+        recent = {(q.strip(), a.strip()) for q, a in merged_exchanges[-4:]}
+        for pair in exchanges:
+            if not isinstance(pair, list) or len(pair) != 2:
+                continue
+            q_text, a_text = str(pair[0]).strip(), str(pair[1]).strip()
+            if not q_text or not a_text:
+                continue
+            if (q_text, a_text) in recent:
+                continue
+            merged_exchanges.append([q_text, a_text])
+            recent = {(q.strip(), a.strip()) for q, a in merged_exchanges[-4:]}
+
+    if not merged_exchanges:
         raise ValueError("the LLM could not extract any exchanges")
-    data.setdefault("participants", {})
-    data["participants"].setdefault("q", "Interviewer")
-    data["participants"].setdefault("a", target)
-    return data
+
+    return {
+        "participants": {"q": questioner or "Interviewer", "a": target},
+        "date": found_date or None,
+        "url": found_url or None,
+        "exchanges": merged_exchanges,
+    }
 
 
-def import_conversation_file(dataset: DatasetLike, path: str, target: str) -> str:
+def import_conversation_file(
+    dataset: DatasetLike,
+    path: str,
+    target: str,
+    *,
+    date: str = "",
+    context: str = "",
+    url: str = "",
+    dedupe: bool = False,
+) -> str:
     """
     Import one conversation file (structured or not) as a transcript.
 
@@ -252,22 +362,41 @@ def import_conversation_file(dataset: DatasetLike, path: str, target: str) -> st
     treated as raw text and structured with an LLM.
 
     Returns:
-        str: The transcript path written.
+        str: The transcript path written, or "" when skipped as a duplicate.
     """
     source_path = Path(path).expanduser().resolve()
     with source_path.open() as f:
         raw = f.read()
 
     data = parse_json_or_jsonl(raw) if source_path.suffix in (".json", ".jsonl") else None
-    today = datetime.now(timezone.utc).date().isoformat()
+    seen = existing_transcript_fingerprints(dataset) if dedupe else set()
 
-    if is_transcript(data):
+    def _maybe_write(
+        participants: Dict[str, str],
+        resolved_date: str,
+        resolved_url: str,
+        exchanges: List[List[str]],
+        resolved_context: str = "",
+    ) -> str:
+        if dedupe and transcript_fingerprint(resolved_url, exchanges) in seen:
+            hx.say(f"  skipped duplicate conversation from {source_path.name}")
+            return ""
         return write_transcript(
             dataset,
+            participants,
+            resolved_date or "unknown",
+            resolved_url,
+            exchanges,
+            context=resolved_context,
+        )
+
+    if is_transcript(data):
+        return _maybe_write(
             data["participants"],
-            data.get("date") or today,
-            data.get("url") or str(source_path),
+            date or data.get("date") or "unknown",
+            url or data.get("url") or str(source_path),
             data["exchanges"],
+            context or str(data.get("context") or ""),
         )
 
     conversations = find_message_arrays(data)
@@ -283,22 +412,23 @@ def import_conversation_file(dataset: DatasetLike, path: str, target: str) -> st
             raise ValueError(f"{path}: no question/answer exchanges found")
         top = max(questioners, key=lambda k: questioners[k]) if questioners else ""
         meta = data if isinstance(data, dict) else {}
-        return write_transcript(
-            dataset,
+        return _maybe_write(
             {"q": top or "Interviewer", "a": target},
-            meta.get("date") or today,
-            meta.get("url") or str(source_path),
+            date or meta.get("date") or "unknown",
+            url or meta.get("url") or str(source_path),
             exchanges,
+            context or str(meta.get("context") or ""),
         )
 
-    hx.step(f"{path}: unstructured, extracting exchanges with {STRUCTURER_MODEL}")
+    model = os.environ.get("RAFT_LLM_MODEL", STRUCTURER_MODEL)
+    hx.step(f"{path}: unstructured, extracting exchanges with {model}")
     structured = structure_raw_conversation(raw, target)
-    return write_transcript(
-        dataset,
+    return _maybe_write(
         structured["participants"],
-        structured.get("date") or today,
-        structured.get("url") or str(source_path),
+        date or structured.get("date") or "unknown",
+        url or structured.get("url") or str(source_path),
         structured["exchanges"],
+        context or "an interview",
     )
 
 

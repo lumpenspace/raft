@@ -144,6 +144,14 @@ class DatasetPaths:
         )
 
     @property
+    def mlx_run_path(self) -> Path:
+        return (
+            self.root / "conversations" / "mlx-run"
+            if self.project
+            else self.root / "data" / f"{self.name}_mlx_run"
+        )
+
+    @property
     def ariadne_cache_path(self) -> Path:
         return (
             self.root / "fetch" / "ariadne-cache.json"
@@ -187,6 +195,7 @@ def find_project(start: str | os.PathLike[str] | None = None) -> DatasetPaths | 
 
 def initialize_project(
     directory: str | os.PathLike[str] | None = None,
+    target: str = "",
 ) -> tuple[DatasetPaths, bool]:
     """Initialize ``directory`` (cwd by default) without overwriting data.
 
@@ -202,6 +211,10 @@ def initialize_project(
     if marker.exists():
         project = DatasetPaths.from_project(root)
         _ensure_project_dirs(root, adopting=True)
+        if target:
+            from .state import update_meta
+
+            update_meta(project, target=target)
         return project, False
 
     _ensure_project_dirs(root, adopting=False)
@@ -210,7 +223,7 @@ def initialize_project(
         "format": PROJECT_FORMAT,
         "name": name,
         "collection": _collection_slug(name),
-        "target": "",
+        "target": target,
     }
     try:
         with marker.open("x", encoding="utf-8") as handle:
