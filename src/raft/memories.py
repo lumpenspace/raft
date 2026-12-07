@@ -16,7 +16,7 @@ from openai.types.chat import (
     ChatCompletionUserMessageParam,
 )
 
-from . import hx
+from . import hx, state
 from .prompt_manager import NO_VERDICT, PromptManager
 from .embeddings_helpers import get_embedding, store_exchange_embedding
 from .sources import date_num
@@ -113,11 +113,39 @@ class MemoryManager:
         self._dated: Union[bool, None] = None
         self.encoder = encoding.encode
         self.metadata = metadata
-        self.openai_client = client or OpenAI()
+        self._openai_client = client
         self.prompt_manager = PromptManager()
 
+    @property
+    def openai_client(self) -> OpenAI:
+        if self._openai_client is None:
+            self._openai_client = OpenAI()
+        return self._openai_client
+
+    @openai_client.setter
+    def openai_client(self, value: Optional[OpenAI]) -> None:
+        self._openai_client = value
+
+    @property
+    def author_name(self) -> str:
+        """The persona's display name (metadata target -> state target -> dataset slug)."""
+        meta = getattr(self, "metadata", None) or {}
+        participants = meta.get(MetaDataKeyEnum.PARTICIPANTS)
+        if isinstance(participants, dict) and participants.get("a"):
+            return str(participants["a"])
+        dataset = getattr(self, "dataset", None)
+        if dataset is not None:
+            target = state.load_meta(dataset).get("target")
+            if target:
+                return str(target)
+        return str(getattr(self, "name", ""))
+
     def get_similar_and_summarize(
-        self, exchange: List[str], prev_answer: str, store: bool = True
+        self,
+        exchange: List[str],
+        prev_answer: str,
+        store: bool = True,
+        no_useful_check: bool = False,
     ) -> str:
         """
         Get similar extracts and summarize them.
@@ -127,6 +155,7 @@ class MemoryManager:
             prev_answer (str): The previous answer.
             store (bool): Also store the question's embedding (see
                 get_similar_extracts).
+            no_useful_check (bool): Skip the usefulness check in the summarizer.
 
         Returns:
             str: Summarized useful memories.
@@ -140,7 +169,7 @@ class MemoryManager:
         if PACE:
             time.sleep(PACE)
         summaries: List[Dict[str, str]] = self.summarize_helpful_memories(
-            question, similar, prev_answer
+            question, similar, prev_answer, no_useful_check=no_useful_check
         )
 
         useful_memories = ""
@@ -210,9 +239,15 @@ class MemoryManager:
         results = self.collection.query(**query_args)
         if store:
             # After the query, so an exchange never retrieves itself.
+            answer = exchange[1] if len(exchange) > 1 else ""
+            store_embedding = (
+                get_embedding(f"{exchange[0]}\n{answer}") if answer.strip() else embedding
+            )
             store_exchange_embedding(
-                {"question": exchange[0], "answer": exchange[1] if len(exchange) > 1 else ""},
-                self.dataset, string_metadata, embedding,
+                {"question": exchange[0], "answer": answer},
+                self.dataset,
+                string_metadata,
+                store_embedding,
             )
 
         extracted_data: ExtractedDataType = [
@@ -258,7 +293,7 @@ class MemoryManager:
                 memory["document"],
                 question,
                 prev_answer,
-                author=self.name,
+                author=self.author_name,
                 useful_check=not no_useful_check,
                 date=str(memory.get("date") or ""),
                 title=str(memory.get("title") or ""),
@@ -273,6 +308,7 @@ class MemoryManager:
         question: str,
         similar: ExtractedDataType,
         prev_answer: str,
+        no_useful_check: bool = False,
     ) -> List[Dict[str, str]]:
         """
         Summarize helpful memories from similar extracts.
@@ -289,7 +325,9 @@ class MemoryManager:
         with ThreadPoolExecutor() as executor:
             summaries = list(
                 executor.map(
-                    lambda x: self.summarize_memory(x, question, prev_answer),
+                    lambda x: self.summarize_memory(
+                        x, question, prev_answer, no_useful_check=no_useful_check
+                    ),
                     similar,
                 )
             )
@@ -337,7 +375,7 @@ class MemoryManager:
             if not trace:
                 try:
                     trace = self.prompt_manager.reasoning_trace(
-                        question, answer, memories, prev_answer, author=self.name,
+                        question, answer, memories, prev_answer, author=self.author_name,
                         objection=objection, rejected=rejected if objection else "",
                     )
                 except Exception as e:  # noqa: BLE001 -- one lost call must not end a long run
@@ -356,7 +394,7 @@ class MemoryManager:
             else:
                 try:
                     passed, why = self.prompt_manager.check_trace(
-                        question, memories, trace, answer, author=self.name, prev_answer=prev_answer
+                        question, memories, trace, answer, author=self.author_name, prev_answer=prev_answer
                     )
                 except Exception as e:  # noqa: BLE001
                     hx.warn(f"trace judge call failed: {e}")
@@ -394,10 +432,8 @@ class MemoryManager:
         # grounding collection it retrieves from.
         memories = self.get_similar_and_summarize([question, ""], "", store=False)
         today = datetime.now().date().isoformat()
-        target = self.metadata.get(MetaDataKeyEnum.PARTICIPANTS, {}).get("a") if isinstance(
-            self.metadata.get(MetaDataKeyEnum.PARTICIPANTS), dict) else None
         system = self.prompt_manager.get_interview_system_message(
-            "someone", target or self.name, today, "a conversation", thinking
+            "someone", self.author_name, today, "a conversation", thinking
         )
         messages: List[ChatCompletionMessageParam] = [system]
         if memories and thinking:

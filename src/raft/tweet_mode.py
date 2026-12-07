@@ -8,9 +8,19 @@ documents (data/{name}.jsonl, ready for `raft chunk`) and reply branches
 become q/a transcripts (ready for `raft ft:gen`).
 """
 
+import csv
+import hashlib
+import json
+import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .convo_structurer import messages_to_exchanges, write_transcript
+from .convo_structurer import (
+    existing_transcript_fingerprints,
+    messages_to_exchanges,
+    transcript_fingerprint,
+    write_transcript,
+)
 from . import hx
 from .interactive import ask, ask_path, bail, choose, confirm
 from .project import DatasetLike, DatasetPaths, dataset_paths
@@ -97,6 +107,13 @@ def select_documents(
     return kept
 
 
+def _reply_body_len(text: str) -> int:
+    """Length of substantive reply text after stripping leading @mentions, URLs, and whitespace."""
+    cleaned = re.sub(r"https?://\S+", "", text or "")
+    cleaned = re.sub(r"(?:^|\s)@\w+", " ", cleaned)
+    return len(" ".join(cleaned.split()))
+
+
 def import_documents(
     dataset: DatasetLike,
     documents: List[Dict[str, Any]],
@@ -105,6 +122,7 @@ def import_documents(
     since: str = "",
     until: str = "",
     limit: Optional[int] = None,
+    min_reply_chars: int = 0,
 ) -> None:
     """
     Import ariadne raft documents as grounding corpus + transcripts.
@@ -115,6 +133,8 @@ def import_documents(
         target (str): Handle/name of the person being emulated.
         since, until, limit: the shared fetch window and cap (threads,
             newest first).
+        min_reply_chars: skip conversation threads whose longest reply body
+            (excluding leading @mentions and URLs) is shorter than this.
     """
     from .sources import append_corpus_records
 
@@ -130,6 +150,7 @@ def import_documents(
     # One transcript per thread, each with its own date: what the persona
     # may recall while replying is everything dated before it.
     threads: List[Dict[str, Any]] = []
+    short_skipped = 0
 
     for doc in documents:
         meta = doc.get("metadata", {})
@@ -162,6 +183,9 @@ def import_documents(
                     f"conversation row {doc_id} had no usable target exchange; skipped"
                 )
                 continue
+            if min_reply_chars > 0 and max(_reply_body_len(a) for _, a in exchanges) < min_reply_chars:
+                short_skipped += 1
+                continue
             network = "Bluesky" if "bsky.app" in url else "X"
             threads.append(
                 {
@@ -173,11 +197,22 @@ def import_documents(
                 }
             )
 
+    if short_skipped:
+        hx.say(f"  {short_skipped} short thread(s) below {min_reply_chars} reply chars skipped")
+
     n_docs = append_corpus_records(paths, records)
 
     threads.sort(key=lambda t: t["date"] if t["date"] != "unknown" else "")
+    seen_fps = existing_transcript_fingerprints(paths)
+    written_threads = 0
+    dup_threads = 0
     n_exchanges = 0
     for thread in threads:
+        fp = transcript_fingerprint(thread["url"], thread["exchanges"])
+        if fp in seen_fps:
+            dup_threads += 1
+            continue
+        seen_fps.add(fp)
         write_transcript(
             paths,
             {"q": thread["questioner"], "a": target},
@@ -186,11 +221,15 @@ def import_documents(
             thread["exchanges"],
             context=thread["context"],
         )
+        written_threads += 1
         n_exchanges += len(thread["exchanges"])
+
+    if dup_threads:
+        hx.say(f"  {dup_threads} already-imported thread(s) skipped")
 
     hx.ok(
         f"imported {n_docs} grounding documents into {paths.corpus_path} and "
-        f"{n_exchanges} exchanges into {len(threads)} conversation(s)"
+        f"{n_exchanges} exchanges into {written_threads} conversation(s)"
     )
     if n_docs and not threads:
         hx.warn(
@@ -282,6 +321,7 @@ def build_options_for(user: str = "", archive: str = "", since: str = "") -> Dic
 def _gather_x(
     ariadne, dataset: DatasetLike, default_handle: str, role: str = "auto",
     options: Dict[str, Any] | None = None, until: str = "", limit: Optional[int] = None,
+    min_reply_chars: int = 0,
 ) -> int:
     """Run the X/Twitter branch and import its documents. Returns doc count."""
     options = options or ask_build_options()
@@ -309,13 +349,17 @@ def _gather_x(
             "recover them later with `ariadne cache retry`, then re-run tweet mode"
         )
     handle = options.get("target_user") or options.get("for_user") or default_handle
-    import_documents(paths, documents, handle, role=role, since=options.get("since", ""), until=until, limit=limit)
+    import_documents(
+        paths, documents, handle, role=role, since=options.get("since", ""),
+        until=until, limit=limit, min_reply_chars=min_reply_chars,
+    )
     return len(documents)
 
 
 def _gather_bluesky(
     ariadne, dataset: DatasetLike, default_handle: str, role: str = "auto",
     handle: str = "", since: str = "", until: str = "", limit: Optional[int] = None,
+    min_reply_chars: int = 0,
 ) -> int:
     """Run the Bluesky branch and import its documents. Returns doc count."""
     if not hasattr(ariadne, "build_bluesky"):
@@ -339,7 +383,10 @@ def _gather_bluesky(
         hx.warn("no Bluesky conversations were reconstructed")
         return 0
     hx.ok(f"reconstructed {len(documents)} Bluesky thread(s)")
-    import_documents(dataset, documents, handle.lstrip("@"), role=role, since=since, until=until, limit=limit)
+    import_documents(
+        dataset, documents, handle.lstrip("@"), role=role, since=since,
+        until=until, limit=limit, min_reply_chars=min_reply_chars,
+    )
     return len(documents)
 
 
@@ -364,6 +411,7 @@ def run_tweet_mode(
     since: str = "",
     until: str = "",
     limit: Optional[int] = None,
+    min_reply_chars: int = 0,
 ) -> None:
     """
     Run the tweet-mode flow end to end.
@@ -416,11 +464,15 @@ def run_tweet_mode(
     total = 0
     if want_x:
         options = build_options_for(user, archive, since) if scripted else None
-        total += _gather_x(ariadne, paths, target, role=role, options=options, until=until, limit=limit)
+        total += _gather_x(
+            ariadne, paths, target, role=role, options=options, until=until,
+            limit=limit, min_reply_chars=min_reply_chars,
+        )
     if want_bsky:
         total += _gather_bluesky(
             ariadne, paths, target, role=role,
-            handle=user.lstrip("@") if scripted else "", since=since, until=until, limit=limit,
+            handle=user.lstrip("@") if scripted else "", since=since, until=until,
+            limit=limit, min_reply_chars=min_reply_chars,
         )
 
     if total == 0:
@@ -443,3 +495,191 @@ def run_tweet_mode(
 
         files_helper.chunker(paths)
         embeddings_helpers.store_grounding_embeddings(paths)
+
+
+def _first_nonempty(mapping: Dict[str, Any], *keys: str) -> str:
+    lowered = {str(k).lower(): v for k, v in mapping.items()}
+    for key in keys:
+        val = lowered.get(key.lower())
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _parse_scraped_tweet_rows(path: Path) -> List[Dict[str, str]]:
+    """
+    Parse a scraped tweets file (.json, .jsonl, .csv, or .txt/.md) into
+    normalized {"text", "date", "url", "parent_text", "parent_author", "author"} dicts.
+    """
+    raw = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    raw_items: List[Any] = []
+
+    if suffix == ".csv":
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            raw_items = list(csv.DictReader(handle))
+    elif suffix in (".json", ".jsonl"):
+        parsed: Any = None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if isinstance(parsed, list):
+            raw_items = parsed
+        elif isinstance(parsed, dict):
+            for key in ("tweets", "data", "items", "results"):
+                if isinstance(parsed.get(key), list):
+                    raw_items = parsed[key]
+                    break
+            else:
+                raw_items = [parsed]
+    else:
+        blocks = re.split(r"\r?\n\s*\r?\n+", raw.strip()) if re.search(r"\r?\n\s*\r?\n", raw.strip()) else raw.splitlines()
+        raw_items = [b.strip() for b in blocks if b.strip()]
+
+    rows: List[Dict[str, str]] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                rows.append({"text": text, "date": "", "url": "", "parent_text": "", "parent_author": "", "author": ""})
+            continue
+        if not isinstance(item, dict):
+            continue
+        legacy = item.get("legacy") if isinstance(item.get("legacy"), dict) else {}
+        merged = {**legacy, **item}
+        text = _first_nonempty(merged, "full_text", "text", "content", "tweet", "body")
+        if not text:
+            continue
+        date = iso_date(_first_nonempty(merged, "created_at", "date", "timestamp", "createdAt"))
+        url = _first_nonempty(merged, "url", "link", "tweet_url", "permalink")
+        author = _first_nonempty(merged, "username", "screen_name", "author", "handle", "user").lstrip("@")
+        if not url:
+            tid = _first_nonempty(merged, "id_str", "id", "rest_id", "tweet_id")
+            if tid:
+                url = f"https://x.com/{author or 'i'}/status/{tid}"
+        parent_text = _first_nonempty(
+            merged, "in_reply_to_text", "parent_text", "replied_to_text", "reply_to_text", "prompt", "question"
+        )
+        parent_author = _first_nonempty(
+            merged, "in_reply_to_screen_name", "parent_author", "reply_to_user", "questioner"
+        ).lstrip("@")
+        rows.append({
+            "text": text,
+            "date": date,
+            "url": url,
+            "parent_text": parent_text,
+            "parent_author": parent_author,
+            "author": author,
+        })
+    return rows
+
+
+def import_scraped_tweets_file(
+    dataset: DatasetLike,
+    path: str,
+    target: str,
+    *,
+    role: str = "auto",
+    since: str = "",
+    until: str = "",
+    limit: Optional[int] = None,
+    min_reply_chars: int = 0,
+) -> Dict[str, int]:
+    """
+    Import a scraped tweets list (JSON, JSONL, CSV, or plain text) with zero
+    external dependencies (no ``ariadne`` required).
+
+    Rows that include a parent/reply question become dated conversations when
+    ``role`` is ``"auto"`` or ``"conversation"``; standalone tweets become
+    grounding documents when ``role`` is ``"auto"`` or ``"corpus"``.
+    """
+    from .sources import append_corpus_records, select_records
+
+    if role not in ("auto", "conversation", "corpus"):
+        raise ValueError(f"unknown source role: {role}")
+    source_path = Path(path).expanduser().resolve()
+    parsed = _parse_scraped_tweet_rows(source_path)
+    if not parsed:
+        raise ValueError(f"{path}: no tweets found")
+
+    filtered = select_records(parsed, since=since, until=until, limit=limit)
+    paths = dataset_paths(dataset)
+    handle = (target or "").lstrip("@")
+
+    corpus_records: List[Dict[str, Any]] = []
+    threads: List[Dict[str, Any]] = []
+    short_skipped = 0
+
+    for row in filtered:
+        text = row["text"]
+        date = row["date"]
+        url = row["url"]
+        parent_text = row["parent_text"]
+        parent_author = row["parent_author"]
+        has_reply = bool(parent_text)
+
+        dest = role if role != "auto" else ("conversation" if has_reply else "corpus")
+        if dest == "corpus":
+            digest = hashlib.sha1(f"{date}\0{text}".encode("utf-8")).hexdigest()[:16]
+            corpus_records.append({
+                "title": f"tweet {date}" if date else f"tweet {digest[:8]}",
+                "link": url or f"scraped:{digest}",
+                "date": date or "unknown",
+                "content": text,
+            })
+        elif dest == "conversation":
+            if not has_reply:
+                continue
+            if min_reply_chars > 0 and _reply_body_len(text) < min_reply_chars:
+                short_skipped += 1
+                continue
+            network = "Bluesky" if "bsky.app" in url else "X"
+            threads.append({
+                "date": date or "unknown",
+                "url": url or ("https://bsky.app" if network == "Bluesky" else "https://x.com"),
+                "questioner": parent_author or f"{network} interlocutors",
+                "context": f"a reply thread on {network}",
+                "exchanges": [[parent_text, text]],
+            })
+
+    if short_skipped:
+        hx.say(f"  {short_skipped} short reply(s) below {min_reply_chars} chars skipped")
+
+    n_docs = append_corpus_records(paths, corpus_records)
+
+    threads.sort(key=lambda t: t["date"] if t["date"] != "unknown" else "")
+    seen_fps = existing_transcript_fingerprints(paths)
+    n_transcripts = 0
+    n_exchanges = 0
+    dup_threads = 0
+    for thread in threads:
+        fp = transcript_fingerprint(thread["url"], thread["exchanges"])
+        if fp in seen_fps:
+            dup_threads += 1
+            continue
+        seen_fps.add(fp)
+        write_transcript(
+            paths,
+            {"q": thread["questioner"], "a": target or handle or paths.name},
+            thread["date"],
+            thread["url"],
+            thread["exchanges"],
+            context=thread["context"],
+        )
+        n_transcripts += 1
+        n_exchanges += len(thread["exchanges"])
+
+    if dup_threads:
+        hx.say(f"  {dup_threads} already-imported thread(s) skipped")
+    if role == "conversation" and not threads:
+        hx.warn(
+            f"{source_path.name}: no rows had reply/parent context (in_reply_to_text / prompt / question); "
+            "import as grounding corpus instead, or add reply context columns"
+        )
+
+    hx.ok(
+        f"imported {n_docs} grounding document(s) and {n_exchanges} exchange(s) "
+        f"into {n_transcripts} conversation(s) from {source_path.name}"
+    )
+    return {"documents": n_docs, "exchanges": n_exchanges, "transcripts": n_transcripts}

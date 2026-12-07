@@ -21,6 +21,37 @@ ok then, a friend asked so now it is more lenient with the version number and us
 
 (2.1: poetry is gone — it's uv + hatchling now, like the other repos in this constellation.)
 
+## 3.2
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release notes. Highlights:
+
+- **Subparser CLI, `raft status`, `raft eval`, `raft fetch file`, & scraped tweets**: every
+  command and `raft fetch <source>` now has its own parser and `-h` help, plus
+  `-V`/`--version`, `raft init --target`, `raft status [--json]`, `raft eval`,
+  `raft fetch file --role conversation|corpus`, `raft fetch tweets --file <path>`
+  (zero-dependency CSV/JSON/JSONL/TXT scraped tweet importer), `--role conversation`
+  on `url`/`pdf`/`rss`/`substack` (with `--date` and `--context`), `--min-reply-chars`
+  for tweets, and wired-up `--no-useful-check`.
+- **Beginner-friendly `raft interactive` wizard**: plain-English walkthrough
+  ("Who is the person you'd like to simulate?", plain memory vs. conversation
+  explanations, queued-source summary, scraped tweets list option, MLX venue
+  prompts, and terminal vs. browser interview launch).
+- **Pipeline reliability & speed**: chunked LLM structuring for >24k
+  transcripts, safe `"unknown"` fallback dates (no silent `today` leaks),
+  transcript deduplication, chronological & atomically checkpointed `raft ft:gen`
+  with `--resume`, overlapping token-safe chunking (`RAFT_CHUNK_TOKENS=1024`,
+  `RAFT_CHUNK_OVERLAP=128`), batched/resumable embeddings with collision-free
+  IDs, Q+A conversation memory embeddings, and proper target-name resolution.
+- **Native Apple Silicon MLX training (`--target mlx`)**: train LoRA adapters
+  directly via `mlx-lm` (`pip install 'raft-ft[mlx]'`) with `raft ft:run --model
+  <id> --target mlx [--fuse]` (handles `<think>`/`reasoning_content` splitting
+  automatically for Qwen3.5/3.8).
+- **Multi-turn interviewing in `raft serve`**: stateful conversation history,
+  in-process MLX & `/v1/completions` prefilled `<think>` inference, invented-recall
+  flagging, `--interviewer`, `--context`, `--save <file.md|json>`, and
+  `--web <port>` interview UI (plus `raft eval` / `phase_eval` unblocked for
+  MLX and served endpoints).
+
 ## 3.1
 
 - **`raft fetch <source>`** — every importer is now one command with one shape:
@@ -369,30 +400,34 @@ raft -h
 
 The following actions are available:
 
-- init: Initialize a persona project in the current or specified directory.
+- init: Initialize a persona project in the current or specified directory (--target NAME).
+- status: Inspect the project's corpus, chunks, conversations, models, and active endpoints.
 - interactive: Guided session in five phases: gather, prep, train, eval, serve.
 - fetch <source>: Import one source into the project. Sources:
     lesswrong  a LessWrong / EA Forum user: --user <handle> (--forum, --min-karma,
                --no-older-comments)
     tweets     X / Bluesky through ariadne: --user <handle> (a dotted handle is Bluesky)
-               or --archive <X export>; --network x|bluesky|both
-    substack   a whole publication as grounding: --blog <subdomain>
-    rss        a blog, RSS or Atom feed as grounding: --url <feed or site> (--no-full-pages)
-    url        one web page as grounding: --url <page>
-    pdf        PDF files as grounding: --file <path> (repeatable)
-  Shared: --since / --until YYYY-MM-DD keep only what was written in the window;
-  --limit N keeps the newest N (conversations for lesswrong and tweets, documents
-  otherwise; lesswrong defaults to 200); --role auto|corpus|conversation for the
-  two sources that feed both. Each source asks for what its flags leave out.
-- chunk: Chunk the blog into 4096 token pieces and store them in /data.
-- embed: Create embeddings for the chunks and store them.
-- ft:gen: Generate finetune files for the blog (--thinking for reasoning models).
-- ft:run: Run the finetune job (OpenAI, or huggingface via opbdh).
-- bench:setup: Setup the benchmark for the blog.
-- ask: Ask a question about the blog content.
-- serve: Chat with the finetuned persona, retrieval-augmented.
+               or --archive <X export>; --network x|bluesky|both; --min-reply-chars N;
+               or --file <scraped CSV/JSON/JSONL/TXT> (no ariadne required)
+    substack   a whole publication: --blog <subdomain>
+    rss        a blog, RSS or Atom feed: --url <feed or site> (--no-full-pages)
+    url        one web page: --url <page>
+    pdf        PDF files: --file <path> (repeatable)
+    file       local transcripts, chat logs, text or JSONL files: --file <path> (repeatable)
+  Shared: --since / --until YYYY-MM-DD; --limit N (newest N; lesswrong defaults to 200);
+  --role auto|corpus|conversation; --date YYYY-MM-DD / --context "..." for interviews.
+- chunk: Split the corpus into overlapping chunks (--chunk-tokens, --overlap).
+- embed: Embed chunks in batches and store them in Chroma (--batch-size, --force).
+- ft:gen: Generate finetune examples (--thinking, --resume, --no-useful-check,
+  --recheck-traces, --rewrite-traces).
+- ft:run: Run the finetune job (OpenAI API, GPU pod / MPS / CUDA via opbdh, or
+  Apple Silicon via `--target mlx`).
+- bench:setup: Generate the benchmark dataset (--thinking).
+- eval: Run stored test questions against the finetuned persona.
+- ask: Ask a single retrieval-augmented question (--question, --model, --thinking).
+- serve: Interview / chat with the finetuned persona (--interviewer, --context,
+  --save <file.md|json>, --web <port>). Supports MLX, /v1/completions, and chat APIs.
 - comment: Have the persona comment on a post (--source <url|file>, or --web <port>).
-  Needs RAFT_MLX_MODEL (an MLX-converted persona) or OPENAI_BASE_URL + --model.
 ```
 
 ## Licence

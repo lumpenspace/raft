@@ -4,6 +4,7 @@ import time
 import json
 import tiktoken
 from typing import List, Dict, Any, Tuple, Union
+from . import hx
 from .prompt_manager import PromptManager
 from .project import DatasetLike, dataset_paths
 from openai.types.chat import ChatCompletionSystemMessageParam as SystemMessageParam
@@ -119,11 +120,11 @@ def create_finetune_job(name: str, file: Any, model: str) -> Any:
     Returns:
         Any: The created fine-tuning job.
     """
-    print(f"creating finetune job for: {model}")
+    hx.step(f"creating finetune job for {model}")
     job = _get_client().fine_tuning.jobs.create(
         training_file=file.id, model=model, suffix=name
     )
-    print(f"Fine tune started for job: {job.id} with model: {model}")
+    hx.ok(f"fine-tune started for job {job.id} with model {model}")
     return job
 
 
@@ -136,7 +137,7 @@ def launch_oai_finetune(dataset: DatasetLike, model: str) -> str:
     """
     paths = dataset_paths(dataset)
     filename = paths.finetune_openai_path
-    print(f"uploading file: {filename}")
+    hx.step(f"uploading file {filename}")
     with open(file=filename, mode="rb") as source_file:
         file = _get_client().files.create(file=source_file, purpose="fine-tune")
     return create_finetune_job(paths.name, file, model).id
@@ -153,10 +154,13 @@ def wait_oai_finetune(job_id: str) -> str:
     while True:
         job = _get_client().fine_tuning.jobs.retrieve(job_id)
         if job.status in ["succeeded", "failed", "cancelled"]:
-            print(f"Fine tune {job.status}. Model ID: {job.fine_tuned_model}")
+            if job.status == "succeeded" and job.fine_tuned_model:
+                hx.ok(f"fine-tune {job.status}. Model ID: {job.fine_tuned_model}")
+            else:
+                hx.warn(f"fine-tune {job.status}. Model ID: {job.fine_tuned_model}")
             return job.fine_tuned_model or ""
         if status != job.status:
-            print(f"Fine tune status: {job.status}")
+            hx.say(f"fine-tune status: {job.status}")
             status = job.status
         time.sleep(2)
 

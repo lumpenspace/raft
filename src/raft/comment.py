@@ -25,7 +25,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
 
 from . import hx, state
@@ -161,24 +161,63 @@ def split_output(text: str, prefilled: int = 0) -> Dict[str, Any]:
 # -- generation ------------------------------------------------------------------
 
 
-def load_mlx(model_dir: str):
-    """(model, tokenizer) through mlx-lm, cached per directory."""
-    if model_dir not in _MODELS:
+def load_mlx(model_dir: str, adapter_path: str = ""):
+    """(model, tokenizer) through mlx-lm, cached per (model, adapter) pair."""
+    key = (model_dir, adapter_path)
+    if key not in _MODELS:
         try:
             from mlx_lm import load
         except ImportError as e:
             raise RuntimeError("mlx-lm is not installed: pip install mlx-lm (Apple silicon only)") from e
-        hx.step(f"loading {model_dir}")
-        _MODELS[model_dir] = load(model_dir)
-    return _MODELS[model_dir]
+        hx.step(f"loading {model_dir}" + (f" + {adapter_path}" if adapter_path else ""))
+        _MODELS[key] = load(model_dir, adapter_path=adapter_path) if adapter_path else load(model_dir)
+    return _MODELS[key]
 
 
-def generate_mlx(model_dir: str, prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = 0.7) -> str:
+def generate_mlx(
+    model_dir: str,
+    prompt: str,
+    max_tokens: int = MAX_TOKENS,
+    temperature: float = 0.7,
+    adapter_path: str = "",
+) -> str:
     from mlx_lm import generate
     from mlx_lm.sample_utils import make_sampler
 
-    model, tokenizer = load_mlx(model_dir)
+    model, tokenizer = load_mlx(model_dir, adapter_path=adapter_path) if adapter_path else load_mlx(model_dir)
     return generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, sampler=make_sampler(temp=temperature, top_p=0.9))
+
+
+def resolve_mlx_model(dataset: DatasetLike, model: str = "") -> Tuple[str, str]:
+    """
+    Resolve an MLX model/adapter pair ``(model_path_or_id, adapter_path)``
+    from ``model``, ``RAFT_MLX_MODEL``, or a recorded ``mlx`` entry in the
+    dataset state. Returns ``("", "")`` when no MLX model is configured.
+    """
+    paths = dataset_paths(dataset)
+    models = state.load_meta(paths).get("finetuned_models", [])
+    if model:
+        for entry in reversed(models):
+            if entry.get("model") == model and entry.get("backend") == "mlx":
+                base = str(entry.get("base_model") or "")
+                adapter = str(entry.get("adapter_path") or "")
+                if base and adapter and model == adapter:
+                    return base, adapter
+                return model, ""
+        return model, ""
+    env_model = os.environ.get("RAFT_MLX_MODEL", "").strip()
+    if env_model:
+        return env_model, ""
+    for entry in reversed(models):
+        if entry.get("backend") == "mlx":
+            recorded = str(entry.get("model") or "")
+            base = str(entry.get("base_model") or "")
+            adapter = str(entry.get("adapter_path") or "")
+            if base and adapter and recorded == adapter:
+                return base, adapter
+            if recorded:
+                return recorded, ""
+    return "", ""
 
 
 def generate_completions(model: str, prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = 0.7) -> str:
@@ -209,11 +248,20 @@ def comment_on(dataset: DatasetLike, source: str, model: str = "", backend: str 
     meta = state.load_meta(paths)
     target = meta.get("target") or paths.name
     thinking = bool(meta.get("thinking"))
-    model = model or os.environ.get("RAFT_MLX_MODEL", "")
+    adapter_path = ""
+    if model:
+        if state.model_backend(paths, model) == "mlx":
+            model, adapter_path = resolve_mlx_model(paths, model)
+    else:
+        model, adapter_path = resolve_mlx_model(paths)
     if not model:
         raise ValueError("no model: pass --model or set RAFT_MLX_MODEL to the MLX-converted persona")
     if backend == "auto":
-        backend = "completions" if os.environ.get("OPENAI_BASE_URL") and not Path(model).expanduser().is_dir() else "mlx"
+        backend = (
+            "completions"
+            if not adapter_path and os.environ.get("OPENAI_BASE_URL") and not Path(model).expanduser().is_dir()
+            else "mlx"
+        )
 
     started = time.time()
     post = fetch_post(source)
@@ -223,7 +271,10 @@ def comment_on(dataset: DatasetLike, source: str, model: str = "", backend: str 
     messages = conversation(post, target, thinking, memories)
     prompt = render_prompt(tokenizer_for(model), messages, memories, thinking)
     if backend == "mlx":
-        text = generate_mlx(model, prompt, max_tokens, temperature)
+        if adapter_path:
+            text = generate_mlx(model, prompt, max_tokens, temperature, adapter_path=adapter_path)
+        else:
+            text = generate_mlx(model, prompt, max_tokens, temperature)
     else:
         text = generate_completions(model, prompt, max_tokens, temperature)
     opening = recall_text(memories)

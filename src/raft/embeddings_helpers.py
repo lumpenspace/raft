@@ -2,12 +2,14 @@
 This module provides helper functions for working with embeddings.
 """
 
+import hashlib
 import json
 import os
 from typing import Dict, Any, List
 from chromadb import PersistentClient
 from openai import OpenAI
 
+from . import hx
 from .sources import date_num
 from .project import DatasetLike, dataset_paths
 
@@ -18,6 +20,10 @@ from .project import DatasetLike, dataset_paths
 EMBEDDING_MODEL = os.environ.get("RAFT_EMBEDDING_MODEL", "text-embedding-ada-002")
 
 _client = None
+
+
+def _embedding_model() -> str:
+    return os.environ.get("RAFT_EMBEDDING_MODEL", EMBEDDING_MODEL)
 
 
 def _get_client() -> OpenAI:
@@ -46,10 +52,37 @@ def get_embedding(text: str) -> List[float]:
         List[float]: The embedding vector.
     """
     embedding_object = _get_client().embeddings.create(
-        input=text, model=EMBEDDING_MODEL
+        input=text, model=_embedding_model()
     )
     embedding_vector = embedding_object.data[0].embedding
     return embedding_vector
+
+
+def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
+    """
+    Embed a batch of texts in a single API call, falling back to
+    per-item calls if the endpoint rejects batch input.
+    """
+    if not texts:
+        return []
+    if len(texts) == 1:
+        return [get_embedding(texts[0])]
+    try:
+        response = _get_client().embeddings.create(
+            input=texts, model=_embedding_model()
+        )
+        ordered = sorted(response.data, key=lambda item: item.index)
+        return [item.embedding for item in ordered]
+    except Exception:
+        return [get_embedding(t) for t in texts]
+
+
+def _chunk_id(metadata: Dict[str, Any]) -> str:
+    """Collision-free chunk ID keyed on source URL/title and part number."""
+    source = str(metadata.get("url") or metadata.get("title") or "")
+    part = str(metadata.get("part") or "1")
+    digest = hashlib.sha1(f"{source}\0{part}".encode("utf-8")).hexdigest()[:16]
+    return f"doc_{digest}_p{part}"
 
 
 def store_exchange_embedding(
@@ -67,8 +100,9 @@ def store_exchange_embedding(
     a_name = participants.get("a", "A") if isinstance(participants, dict) else "A"
     document = f"{q_name}: {question}\n{a_name}: {answer}" if answer else question
 
-    url = metadata.get("url", "")
-    id = "".join(c for c in f"{url}{question[:20]}" if c.isalnum()).lower()
+    url = str(metadata.get("url", ""))
+    digest = hashlib.sha1(f"{url}\0{question}\0{answer}".encode("utf-8")).hexdigest()[:24]
+    id = f"ex_{digest}"
 
     paths = dataset_paths(dataset)
     paths.chroma_path.mkdir(parents=True, exist_ok=True)
@@ -86,32 +120,78 @@ def store_exchange_embedding(
     collection.upsert(ids=id, embeddings=embedding, documents=document, metadatas=meta)
 
 
-def store_grounding_embeddings(dataset: DatasetLike) -> None:
+def store_grounding_embeddings(
+    dataset: DatasetLike,
+    batch_size: int | None = None,
+    force: bool = False,
+) -> int:
     """
-    Store grounding embeddings for a given name.
+    Store grounding embeddings for a given dataset, in batches, skipping
+    chunks already stored with ``date_num`` unless ``force=True``.
 
-    Args:
-        name (str): The name of the collection and file to process.
+    Returns:
+        int: Number of newly embedded/upserted chunks.
     """
     paths = dataset_paths(dataset)
     paths.chroma_path.mkdir(parents=True, exist_ok=True)
     chroma_client = PersistentClient(path=str(paths.chroma_path))
     collection = chroma_client.get_or_create_collection(paths.collection)
 
-    sourcefile = paths.chunks_path
+    resolved_batch = max(
+        1,
+        batch_size
+        if batch_size is not None
+        else int(os.environ.get("RAFT_EMBED_BATCH_SIZE", "64")),
+    )
 
+    sourcefile = paths.chunks_path
+    rows: List[tuple[str, Dict[str, Any], str]] = []
     with sourcefile.open("r") as f:
         for line in f:
+            if not line.strip():
+                continue
             metadata, document = json.loads(line)
-            print(f"Storing {metadata['title']}")
             metadata["date_num"] = date_num(metadata.get("date"))
+            rows.append((_chunk_id(metadata), metadata, document))
 
-            embeddings = get_embedding(document)
-            # upsert so re-running embed refreshes existing chunks (and
-            # backfills date_num on collections from before 2.3).
-            collection.upsert(
-                ids=f"{metadata['title']}_part_{metadata['part']}",
-                embeddings=embeddings,
-                documents=document,
-                metadatas=metadata,
-            )
+    if not rows:
+        hx.warn(f"no chunks found in {sourcefile}")
+        return 0
+
+    already_dated: set[str] = set()
+    if not force:
+        existing = collection.get(include=["metadatas"])
+        for cid, cmeta in zip(
+            existing.get("ids") or [],
+            existing.get("metadatas") or [],
+        ):
+            if isinstance(cmeta, dict) and "date_num" in cmeta:
+                already_dated.add(cid)
+
+    pending = [row for row in rows if row[0] not in already_dated]
+    if not pending:
+        hx.ok(f"all {len(rows)} chunk(s) already embedded in {paths.chroma_path}")
+        return 0
+
+    skipped = len(rows) - len(pending)
+    if skipped:
+        hx.say(f"skipping {skipped} already-embedded chunk(s)")
+
+    hx.step(f"embedding {len(pending)} chunk(s) in batches of {resolved_batch}")
+    embedded = 0
+    for start in range(0, len(pending), resolved_batch):
+        batch = pending[start : start + resolved_batch]
+        ids = [row[0] for row in batch]
+        metadatas = [row[1] for row in batch]
+        documents = [row[2] for row in batch]
+        vectors = get_embeddings_batch(documents)
+        collection.upsert(
+            ids=ids,
+            embeddings=vectors,
+            documents=documents,
+            metadatas=metadatas,
+        )
+        embedded += len(batch)
+        hx.say(f"  {embedded}/{len(pending)} chunk(s) stored")
+    hx.ok(f"embedded {embedded} chunk(s) into {paths.chroma_path}")
+    return embedded

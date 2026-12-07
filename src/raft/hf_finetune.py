@@ -23,7 +23,7 @@ OPBDH_INSTALL_HINT = (
     "then run `opbdh config wizard` to set up your provider credentials."
 )
 
-LOCAL_TARGETS = ("mps", "cuda")
+LOCAL_TARGETS = ("mps", "cuda", "mlx")
 LOCAL_STACK_HINT = (
     "training on this machine needs the runner's stack in this environment:\n"
     "  pip install 'raft-ft[local]'"
@@ -424,13 +424,6 @@ def run_hf_finetune(
     Returns:
         str: The local path of the trained LoRA adapter.
     """
-    opbdh = load_opbdh()
-    if not model:
-        if not interactive:
-            bail("no model given -- pass --model <org/name> or drop --no-interactive")
-        model = pick_model_interactively(opbdh)
-
-    from opbdh import finetune as ft
     overrides = parse_opbdh_flags(list(opbdh_args or []))
     dry_run = overrides.pop("dry_run", False)
     if not isinstance(dry_run, bool):
@@ -438,6 +431,24 @@ def run_hf_finetune(
     target = overrides.pop("target", None)
     if target is True:
         bail(f"--target needs a value: {' or '.join(LOCAL_TARGETS)}")
+
+    if str(target or "").lower() == "mlx":
+        if not model:
+            if not interactive:
+                bail("no model given -- pass --model <org/name> or drop --no-interactive")
+            model = ask("MLX or Huggingface model id (e.g. mlx-community/Qwen3.5-27B-4bit)")
+        from .mlx_finetune import run_mlx_finetune
+
+        info = run_mlx_finetune(dataset, model, overrides, dry_run=dry_run)
+        return info.get("model", "")
+
+    opbdh = load_opbdh()
+    if not model:
+        if not interactive:
+            bail("no model given -- pass --model <org/name> or drop --no-interactive")
+        model = pick_model_interactively(opbdh)
+
+    from opbdh import finetune as ft
     if interactive:
         if target is None and "provider" not in overrides:
             choice = choose(
@@ -445,8 +456,14 @@ def run_hf_finetune(
                 [
                     "use configured provider", "RunPod", "Prime Intellect (multi-cloud marketplace)",
                     "this machine (Apple Silicon / CUDA, via opbdh local execution)",
+                    "this machine (Apple Silicon via MLX)",
                 ],
             )
+            if choice == 4:
+                from .mlx_finetune import run_mlx_finetune
+
+                info = run_mlx_finetune(dataset, model, overrides, dry_run=dry_run)
+                return info.get("model", "")
             if choice == 3:
                 target = default_local_target(opbdh)
             elif choice:

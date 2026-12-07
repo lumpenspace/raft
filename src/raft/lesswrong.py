@@ -29,7 +29,12 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 import requests
 
 from . import hx, state
-from .convo_structurer import messages_to_exchanges, write_transcript
+from .convo_structurer import (
+    existing_transcript_fingerprints,
+    messages_to_exchanges,
+    transcript_fingerprint,
+    write_transcript,
+)
 from .interactive import ask, choose, confirm
 from .project import DatasetLike, dataset_paths
 from .sources import USER_AGENT, append_corpus_records, in_window, iso_date
@@ -376,10 +381,19 @@ def write_transcripts(
     """
     Write every thread branch as its own transcript, oldest first, dated
     and framed ("a LessWrong comment thread under the post ...").
+    Skips branches already present in the dataset.
     """
     article = "an" if forum_name[:1].lower() in "aeiou" else "a"
+    seen = existing_transcript_fingerprints(dataset)
+    written = 0
+    skipped = 0
     for group in sorted(groups, key=lambda g: g["date"]):
         title = group.get("title") or "untitled"
+        fp = transcript_fingerprint(group["url"], group["exchanges"])
+        if fp in seen:
+            skipped += 1
+            continue
+        seen.add(fp)
         write_transcript(
             dataset,
             {"q": group.get("questioner") or f"{forum_name} commenters", "a": target_name},
@@ -388,7 +402,10 @@ def write_transcripts(
             group["exchanges"],
             context=f'{article} {forum_name} comment thread under the post "{title}"',
         )
-    return len(groups)
+        written += 1
+    if skipped:
+        hx.say(f"  {skipped} already-imported thread(s) skipped")
+    return written
 
 
 def import_lesswrong(
